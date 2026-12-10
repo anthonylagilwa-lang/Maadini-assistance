@@ -4548,31 +4548,134 @@
             }
         }
 
+        class MaadiniCloudMemoryDB {
+            constructor(localDB) {
+                this.localDB = localDB;
+                this.cloud = null;
+            }
+
+            async open() {
+                await this.localDB.open();
+                if (window.__maadiniCloudReady) {
+                    try {
+                        this.cloud = await Promise.race([
+                            window.__maadiniCloudReady,
+                            new Promise(res => setTimeout(() => res(null), 4000))
+                        ]);
+                    } catch (e) {
+                        this.cloud = null;
+                    }
+                }
+                return this.localDB.db;
+            }
+
+            async get(key, fallback) {
+                if (this.cloud && this.cloud.getDocValue) {
+                    try {
+                        const remoteVal = await this.cloud.getDocValue(key);
+                        if (remoteVal !== undefined) {
+                            await this.localDB.set(key, remoteVal);
+                            return remoteVal;
+                        }
+                    } catch (e) {}
+                }
+                return await this.localDB.get(key, fallback);
+            }
+
+            async set(key, value) {
+                await this.localDB.set(key, value);
+                if (this.cloud && this.cloud.setDocValue) {
+                    try {
+                        await this.cloud.setDocValue(key, value);
+                    } catch (e) {
+                        console.warn('Firestore sync error for', key, e);
+                    }
+                }
+            }
+        }
+
         window.onload = async () => {
             mountLogos();
             const phoneDB = new MaadiniPhoneMemoryDB();
-            await phoneDB.open();
-            window.app = new MaadiniAssistanceApp(phoneDB);
+            const sharedDB = new MaadiniCloudMemoryDB(phoneDB);
+            await sharedDB.open();
+            window.app = new MaadiniAssistanceApp(sharedDB);
             await window.app.init();
-      };
+            if (sharedDB.cloud && sharedDB.cloud.subscribeAll) {
+                sharedDB.cloud.subscribeAll(async (key, val) => {
+                    if (!window.app || val === undefined) return;
+                    await phoneDB.set(key, val);
+                    if (key in window.app) {
+                        window.app[key] = val;
+                    }
+                    window.app.refreshGlobalIndicators();
+                    window.app.renderUrgencyBanner();
+                    if (window.app.currentStudent) window.app.renderStudentAll();
+                    if (window.app.currentProf) window.app.renderProfAll();
+                    if (window.app.currentAdminSession) window.app.renderAdminAll();
+                });
+            }
+        };
     </script>
 
     <script type="module">
       import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
       import { getAnalytics } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-analytics.js";
+      import { getFirestore, doc, getDoc, setDoc, collection, onSnapshot } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 
       const firebaseConfig = {
-        apiKey: "AIzaSyCl4zEe8aqviojWrV9CZpDyS-JtW5...", // Garde ta clé complète ici
+        apiKey: "AIzaSyCl4zEe8aqviojWrV9CZpDyS-JtW572_Lg",
         authDomain: "maadini-assistance.firebaseapp.com",
         projectId: "maadini-assistance",
         storageBucket: "maadini-assistance.firebasestorage.app",
         messagingSenderId: "189005260416",
-        appId: "1:189005260416:web:5465ccc2de720199f8...", // Garde ton appId complet ici
+        appId: "1:189005260416:web:5465ccc2de720199f8a865",
         measurementId: "G-KVCVRENS5W"
       };
 
-      const app = initializeApp(firebaseConfig);
-      const analytics = getAnalytics(app);
+      window.__maadiniCloudReady = (async () => {
+        try {
+          const fbApp = initializeApp(firebaseConfig);
+          try { getAnalytics(fbApp); } catch (e) {}
+          const db = getFirestore(fbApp);
+          const COL = "maadini_school_state";
+
+          return {
+            async getDocValue(key) {
+              const snap = await getDoc(doc(db, COL, key));
+              if (snap.exists()) {
+                const data = snap.data();
+                return data && data.value !== undefined ? data.value : undefined;
+              }
+              return undefined;
+            },
+            async setDocValue(key, value) {
+              const cleanVal = JSON.parse(JSON.stringify(value));
+              await setDoc(doc(db, COL, key), {
+                value: cleanVal,
+                updatedAt: Date.now()
+              });
+            },
+            subscribeAll(onUpdate) {
+              return onSnapshot(collection(db, COL), (snapshot) => {
+                snapshot.docChanges().forEach((change) => {
+                  if (change.type === "added" || change.type === "modified") {
+                    const data = change.doc.data();
+                    if (data && data.value !== undefined) {
+                      onUpdate(change.doc.id, data.value);
+                    }
+                  }
+                });
+              }, (err) => {
+                console.warn("Firestore realtime listener warning:", err);
+              });
+            }
+          };
+        } catch (err) {
+          console.warn("Firebase init fallback to local IndexedDB:", err);
+          return null;
+        }
+      })();
     </script>
   </body>
 </html>
